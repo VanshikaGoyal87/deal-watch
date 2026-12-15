@@ -71,6 +71,7 @@ class Subscription(Base):
     __table_args__ = (
         CheckConstraint("target_paise > 0"),
         Index("owner_watches", "owner", "listing_id"),
+        Index("watch_targets", "listing_id", "target_paise"),
     )
 
 

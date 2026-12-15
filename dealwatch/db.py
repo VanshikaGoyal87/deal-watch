@@ -1,34 +1,15 @@
 import os
-import sqlite3
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
+
+from alembic import command
+from alembic.config import Config
 
 from sqlalchemy import URL, create_engine, event
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
-
-
-def migrate(db):
-    version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version == 1:
-        return
-    if version != 0:
-        raise RuntimeError(f"Unsupported database version {version}")
-    # Execute complete statements individually: executescript implicitly commits.
-    db.execute("BEGIN IMMEDIATE")
-    with db:
-        if db.execute("PRAGMA user_version").fetchone()[0] == 1:
-            return
-        for name in ("legacy.sql", "v1.sql"):
-            statement = ""
-            for line in Path(__file__).with_name(name).read_text().splitlines(True):
-                statement += line
-                if sqlite3.complete_statement(statement):
-                    db.execute(statement)
-                    statement = ""
-            if statement.strip():
-                raise ValueError(f"Incomplete SQL in {name}")
 
 
 @lru_cache(maxsize=8)
@@ -37,12 +18,7 @@ def sqlite_engine(path):
 
     @event.listens_for(engine, "connect")
     def prepare(connection, _):
-        try:
-            connection.execute("PRAGMA foreign_keys=ON")
-            migrate(connection)
-        except Exception:
-            connection.close()
-            raise
+        connection.execute("PRAGMA foreign_keys=ON")
 
     return engine
 
@@ -54,17 +30,38 @@ def postgres_engine():
                          connect_args={"connect_timeout": 5})
 
 
-@contextmanager
-def database(write=False):
+def configured_engine():
     backend = os.getenv("DEAL_BACKEND", "sqlite")
     if backend == "sqlite":
-        engine = sqlite_engine(os.getenv("DEAL_DB", "deals.db"))
-    elif backend == "postgres":
-        engine = postgres_engine()
-    else:
-        raise ValueError(f"Unknown DEAL_BACKEND: {backend}")
+        return sqlite_engine(os.getenv("DEAL_DB", "deals.db"))
+    if backend == "postgres":
+        return postgres_engine()
+    raise ValueError(f"Unknown DEAL_BACKEND: {backend}")
+
+
+def migration_config():
+    return Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+
+
+# Alembic's programmatic EnvironmentContext uses module-level proxies.
+_migration_lock = Lock()
+
+
+@lru_cache(maxsize=8)
+def _initialize_sqlite(engine):
+    config = migration_config()
+    config.attributes["engine"] = engine
+    command.upgrade(config, "head")
+
+
+@contextmanager
+def database(write=False):
+    engine = configured_engine()
+    if engine.dialect.name == "sqlite":
+        with _migration_lock:
+            _initialize_sqlite(engine)
 
     with Session(engine) as session, session.begin():
-        if write and backend == "sqlite":
+        if write and engine.dialect.name == "sqlite":
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
         yield session

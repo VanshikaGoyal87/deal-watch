@@ -4,3 +4,9 @@
 !dealwatch/
 !dealwatch/*.py
 !dealwatch/*.sql
+!alembic.ini
+!migrations/
+!migrations/*.py
+!migrations/*.mako
+!migrations/versions/
+!migrations/versions/*.py

@@ -20,11 +20,10 @@ Only the API is published, on loopback. PostgreSQL stays on the Compose network.
 The development API uses the database bootstrap role. Use a restricted role
 and separate migration credentials before deploying.
 
-On first startup PostgreSQL applies [postgres.sql](dealwatch/postgres.sql)
-to an empty named volume. No sample records or SQLite files are imported.
-The API waits for PostgreSQL readiness. Run `docker compose down` to stop
-the services and retain the volume. Changing .env later does not rotate the
-stored database password. Initialization SQL only runs on a fresh volume.
+The API container waits for PostgreSQL, then runs Alembic before starting
+Uvicorn. This works for both new and existing volumes. No sample records or
+SQLite files are imported. Run `docker compose down` to retain the volume
+when stopping. Changing .env does not rotate an existing database password.
 
 ## Run with SQLite without Docker
 
@@ -95,7 +94,8 @@ record as a Submission and call ingest(item, source) with a stable source name.
 | dealwatch/orm.py | SQLAlchemy mappings for all four tables |
 | dealwatch/ingestion.py | Deduplication, pricing rules and transaction boundary |
 | dealwatch/store.py | Listing lookup, price history, feed, subscriptions and alert queries |
-| dealwatch/db.py | SQLAlchemy engines, session scope and SQLite migration |
+| dealwatch/db.py | SQLAlchemy engines, session scope and SQLite startup |
+| migrations/versions/ | Ordered Alembic schema revisions for both databases |
 
 ### SQLAlchemy sessions
 
@@ -109,13 +109,9 @@ The PostgreSQL engine pools connections and checks them before reuse.
 SQLite opens a connection per session. Database settings are process-wide,
 so restart the API after changing them.
 
-The ORM maps existing tables. Keep using the SQL scripts below to initialize
-databases because they also install the trigger that updates the feed.
-No data import or schema change is required for the ORM upgrade.
-
 ### Storage model
 
-See [SQLite migration](dealwatch/v1.sql) and [PostgreSQL schema](dealwatch/postgres.sql).
+See [ORM mappings](dealwatch/orm.py) and [Alembic revisions](migrations/versions/).
 
 ```mermaid
 erDiagram
@@ -138,12 +134,36 @@ erDiagram
   and is unique by owner and observation. The API uses a shared local owner.
   Authenticated identities must be connected before exposing personal data.
 
-### SQLite upgrades
+### Database migrations
 
-Stop older processes and back up the database before upgrading. On first
-database access, unversioned files migrate to version 1 in a transaction.
-The migration preserves IDs, historical prices, watches and alerts. A failure
-rolls back the changes. Older code cannot read the upgraded tables.
+Stop older processes and back up existing data before upgrading.
+Revision `0001` initializes empty databases, upgrades legacy SQLite files
+and adopts the original four-table schema. The original SQL files are
+part of this revision and must stay unchanged. Revision `0002` adds an
+index on listing and target price for matching watch alerts.
+
+Run these commands from the project root with the virtual environment active.
+They use SQLite by default (`DEAL_DB` selects the file). To target PostgreSQL,
+set `DEAL_BACKEND=postgres` and the same PG* variables as the application.
+For the running Docker setup, prefix commands with `docker compose exec api`.
+
+```sh
+python -m alembic current
+python -m alembic history
+python -m alembic upgrade head
+python -m alembic check
+```
+
+The SQLite app upgrades on first database access per process. Docker upgrades
+at API startup. For a standalone PostgreSQL server, run the upgrade explicitly.
+To roll back the index with the app stopped, run
+`python -m alembic downgrade 0001` against the selected database.
+The baseline refuses further downgrade to protect existing records.
+
+After editing the ORM, generate a new revision on a development database
+with `python -m alembic revision --autogenerate -m "describe change"`.
+Review the generated operations, especially triggers and SQLite table
+rebuilds. Test upgrade and downgrade on both backends before committing.
 
 ### Concurrency and testing
 
