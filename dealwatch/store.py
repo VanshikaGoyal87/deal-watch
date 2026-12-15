@@ -1,4 +1,4 @@
-from .db import database
+from .db import Postgres, database
 
 FIELDS = """p.id, l.platform, l.sku, l.pincode, p.title, p.url,
             p.price_paise, p.source, p.steal, p.seen_at"""
@@ -8,8 +8,11 @@ def listing_id(db, item):
     key = (item.platform, item.sku, item.pincode)
     db.execute("""INSERT INTO listings(platform,sku,pincode) VALUES(?,?,?)
                   ON CONFLICT(platform,sku,pincode) DO NOTHING""", key)
-    return db.execute("SELECT id FROM listings WHERE platform=? AND sku=? AND pincode=?",
-                      key).fetchone()[0]
+    sql = "SELECT id FROM listings WHERE platform=? AND sku=? AND pincode=?"
+    if isinstance(db, Postgres):
+        # Serialize price changes and watch updates only for this listing.
+        sql += " FOR UPDATE"
+    return db.execute(sql, key).fetchone()["id"]
 
 
 def recent_prices(db, lid):
@@ -20,12 +23,12 @@ def recent_prices(db, lid):
 def record(db, lid, item, source, steal, previous):
     pid = db.execute("""
         INSERT INTO observations(listing_id,title,url,price_paise,source,steal)
-        VALUES(?,?,?,?,?,?)""",
-        (lid, item.title, str(item.url), item.price_paise, source, steal)).lastrowid
+        VALUES(?,?,?,?,?,?) RETURNING id""",
+        (lid, item.title, str(item.url), item.price_paise, source, int(steal))).fetchone()["id"]
     db.execute("""
         INSERT INTO notifications(owner,price_id,target_paise)
         SELECT owner, ?, target_paise FROM subscriptions
-        WHERE listing_id=? AND target_paise>=? AND (? IS NULL OR target_paise<?)
+        WHERE listing_id=? AND target_paise>=? AND (CAST(? AS BIGINT) IS NULL OR target_paise<?)
         """, (pid, lid, item.price_paise, previous, previous))
     return pid
 

@@ -15,6 +15,7 @@ def replay():
 
 
 if __name__ == "__main__":
+    os.environ["DEAL_BACKEND"] = "sqlite"
     os.environ["DEAL_DB"] = "demo.db"
     for result in replay():
         print(result)

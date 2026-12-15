@@ -17,7 +17,7 @@ class StorageTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.path = directory.name + "/test.db"
-        env = patch.dict(os.environ, DEAL_DB=self.path)
+        env = patch.dict(os.environ, DEAL_BACKEND="sqlite", DEAL_DB=self.path)
         env.start()
         self.addCleanup(env.stop)
         self.item = Submission(platform="shop", sku="tea", pincode="560001",

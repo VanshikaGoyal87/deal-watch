@@ -1,0 +1,30 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: dealwatch
+      POSTGRES_USER: dealwatch
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Copy .env.example to .env first}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./dealwatch/postgres.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U dealwatch -d dealwatch"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  api:
+    build: .
+    environment:
+      DEAL_BACKEND: postgres
+      PGHOST: db
+      PGDATABASE: dealwatch
+      PGUSER: dealwatch
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Copy .env.example to .env first}
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${APP_PORT:-8000}:8000"
+volumes:
+  pgdata:

@@ -1,0 +1,6 @@
+**
+!requirements.txt
+!main.py
+!dealwatch/
+!dealwatch/*.py
+!dealwatch/*.sql

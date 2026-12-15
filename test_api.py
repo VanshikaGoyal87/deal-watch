@@ -13,7 +13,7 @@ class DealTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        env = patch.dict(os.environ, DEAL_DB=directory.name + "/test.db")
+        env = patch.dict(os.environ, DEAL_BACKEND="sqlite", DEAL_DB=directory.name + "/test.db")
         env.start()
         self.addCleanup(env.stop)
         self.client = TestClient(app)

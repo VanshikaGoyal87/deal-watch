@@ -4,7 +4,31 @@ Local Python 3.10+ prototype for community deals and automated price feeds.
 Single shared watchlist, no authentication. Keep it on localhost. Prices and
 links are unverified and may be stale. No retailer APIs or paid services.
 
-## Run
+## Run with Docker Compose and PostgreSQL 16
+
+Install Docker with Compose v2. From the repository root, copy the example
+once and replace the development password in .env before the first start.
+
+```sh
+cp .env.example .env
+docker compose up --build
+```
+
+Open [Swagger UI](http://127.0.0.1:8000/docs). If the SQLite API is already
+running on port 8000, set APP_PORT=8080 in .env and open port 8080 instead.
+Only the API is published, on loopback. PostgreSQL stays on the Compose network.
+The development API uses the database bootstrap role. Use a restricted role
+and separate migration credentials before deploying.
+
+On first startup PostgreSQL applies [postgres.sql](dealwatch/postgres.sql)
+to an empty named volume. No sample records or SQLite files are imported.
+The API waits for PostgreSQL readiness. Run `docker compose down` to stop
+the services and retain the volume. Changing .env later does not rotate the
+stored database password. Initialization SQL only runs on a fresh volume.
+
+## Run with SQLite without Docker
+
+Use Python 3.10+ with SQLite 3.35+ for INSERT RETURNING.
 
 ```sh
 python3 -m venv .venv
@@ -14,7 +38,11 @@ python -m unittest -v
 python -m uvicorn main:app
 ```
 
-Open http://127.0.0.1:8000/docs to try the API. The default database is deals.db.
+SQLite defaults to deals.db. The demo CLI always uses demo.db.
+
+## Try the API
+
+Open http://127.0.0.1:8000/docs. The following optional requests write records.
 
 1. Use PUT /watches with the following body.
 
@@ -70,7 +98,7 @@ record as a Submission and call ingest(item, source) with a stable source name.
 
 ### Storage model
 
-See [the schema and migration](dealwatch/v1.sql).
+See [SQLite migration](dealwatch/v1.sql) and [PostgreSQL schema](dealwatch/postgres.sql).
 
 ```mermaid
 erDiagram
@@ -93,16 +121,23 @@ erDiagram
   and is unique by owner and observation. The API uses a shared local owner.
   Authenticated identities must be connected before exposing personal data.
 
-### Upgrading and scaling
+### SQLite upgrades
 
 Stop older processes and back up the database before upgrading. On first
 database access, unversioned files migrate to version 1 in a transaction.
 The migration preserves IDs, historical prices, watches and alerts. A failure
 rolls back the changes. Older code cannot read the upgraded tables.
 
-SQLite serializes writers. BEGIN IMMEDIATE protects the read-check-write
-sequence across concurrent submissions. Monitor write latency and lock errors
-as ingestion grows. If contention becomes sustained, move the store to
-PostgreSQL and lock the relevant listing row during ingestion. For large
-subscriber counts, move notification delivery to workers with a transactional
-outbox and idempotent retries.
+### Concurrency and testing
+
+SQLite serializes writers using BEGIN IMMEDIATE. PostgreSQL locks the
+individual listing with SELECT FOR UPDATE before checking the latest price
+or updating a subscription. This allows different listings to change concurrently.
+Both backends commit a price and its alerts together.
+
+The default test run uses temporary SQLite files. For PostgreSQL integration
+tests, install requirements.txt and set PGHOST, PGDATABASE, PGUSER and
+PGPASSWORD for a development server that permits schema creation. Run
+`TEST_POSTGRES=1 python -m unittest -v`. Each PostgreSQL test creates a
+unique schema and drops it on completion. The Compose database is not
+exposed on the host by default.
