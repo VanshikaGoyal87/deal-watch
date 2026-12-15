@@ -1,7 +1,12 @@
 import os
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
+
+from sqlalchemy import URL, create_engine, event
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import NullPool
 
 
 def migrate(db):
@@ -26,32 +31,40 @@ def migrate(db):
                 raise ValueError(f"Incomplete SQL in {name}")
 
 
-class Postgres:
-    """Adapt the store's positional SQL parameters to psycopg."""
-    def __init__(self, connection):
-        self.connection = connection
+@lru_cache(maxsize=8)
+def sqlite_engine(path):
+    engine = create_engine(URL.create("sqlite", database=path), poolclass=NullPool)
 
-    def execute(self, sql, params=()):
-        return self.connection.execute(sql.replace("?", "%s"), params)
+    @event.listens_for(engine, "connect")
+    def prepare(connection, _):
+        try:
+            connection.execute("PRAGMA foreign_keys=ON")
+            migrate(connection)
+        except Exception:
+            connection.close()
+            raise
+
+    return engine
+
+
+@lru_cache(maxsize=1)
+def postgres_engine():
+    # psycopg reads the standard PG* settings when opening a connection.
+    return create_engine("postgresql+psycopg://", pool_pre_ping=True,
+                         connect_args={"connect_timeout": 5})
 
 
 @contextmanager
 def database(write=False):
     backend = os.getenv("DEAL_BACKEND", "sqlite")
-    if backend == "postgres":
-        import psycopg
-        from psycopg.rows import dict_row
-
-        with psycopg.connect(row_factory=dict_row, connect_timeout=5) as connection:
-            yield Postgres(connection)
-        return
-    if backend != "sqlite":
+    if backend == "sqlite":
+        engine = sqlite_engine(os.getenv("DEAL_DB", "deals.db"))
+    elif backend == "postgres":
+        engine = postgres_engine()
+    else:
         raise ValueError(f"Unknown DEAL_BACKEND: {backend}")
-    with closing(sqlite3.connect(os.getenv("DEAL_DB", "deals.db"))) as db:
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
-        migrate(db)
-        with db:
-            if write:
-                db.execute("BEGIN IMMEDIATE")
-            yield db
+
+    with Session(engine) as session, session.begin():
+        if write and backend == "sqlite":
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        yield session

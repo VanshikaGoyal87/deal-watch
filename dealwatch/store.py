@@ -1,75 +1,83 @@
-from .db import Postgres, database
+from sqlalchemy import insert, literal, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session
 
-FIELDS = """p.id, l.platform, l.sku, l.pincode, p.title, p.url,
-            p.price_paise, p.source, p.steal, p.seen_at"""
+from .db import database
+from .orm import Listing, Notification, Observation, Subscription
 
-
-def listing_id(db, item):
-    key = (item.platform, item.sku, item.pincode)
-    db.execute("""INSERT INTO listings(platform,sku,pincode) VALUES(?,?,?)
-                  ON CONFLICT(platform,sku,pincode) DO NOTHING""", key)
-    sql = "SELECT id FROM listings WHERE platform=? AND sku=? AND pincode=?"
-    if isinstance(db, Postgres):
-        # Serialize price changes and watch updates only for this listing.
-        sql += " FOR UPDATE"
-    return db.execute(sql, key).fetchone()["id"]
+FIELDS = (
+    Observation.id, Listing.platform, Listing.sku, Listing.pincode,
+    Observation.title, Observation.url, Observation.price_paise,
+    Observation.source, Observation.steal, Observation.seen_at,
+)
 
 
-def recent_prices(db, lid):
-    return db.execute("""SELECT id, price_paise FROM observations
-                         WHERE listing_id=? ORDER BY id DESC LIMIT 5""", (lid,)).fetchall()
+def listing_id(db: Session, item):
+    key = dict(platform=item.platform, sku=item.sku, pincode=item.pincode)
+    dialect_insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    db.execute(dialect_insert(Listing).values(**key).on_conflict_do_nothing(
+        index_elements=[Listing.platform, Listing.sku, Listing.pincode]))
+    # SQLite already holds a write lock and omits FOR UPDATE.
+    return db.scalars(select(Listing.id).filter_by(**key).with_for_update()).one()
 
 
-def record(db, lid, item, source, steal, previous):
-    pid = db.execute("""
-        INSERT INTO observations(listing_id,title,url,price_paise,source,steal)
-        VALUES(?,?,?,?,?,?) RETURNING id""",
-        (lid, item.title, str(item.url), item.price_paise, source, int(steal))).fetchone()["id"]
-    db.execute("""
-        INSERT INTO notifications(owner,price_id,target_paise)
-        SELECT owner, ?, target_paise FROM subscriptions
-        WHERE listing_id=? AND target_paise>=? AND (CAST(? AS BIGINT) IS NULL OR target_paise<?)
-        """, (pid, lid, item.price_paise, previous, previous))
-    return pid
+def recent_prices(db: Session, lid):
+    stmt = (select(Observation.id, Observation.price_paise)
+            .where(Observation.listing_id == lid)
+            .order_by(Observation.id.desc()).limit(5))
+    return db.execute(stmt).mappings().all()
+
+
+def record(db: Session, lid, item, source, steal, previous):
+    price = Observation(listing_id=lid, title=item.title, url=str(item.url),
+                        price_paise=item.price_paise, source=source, steal=int(steal))
+    db.add(price)
+    db.flush()  # Obtain the generated ID without committing the transaction.
+    matches = select(Subscription.owner, literal(price.id), Subscription.target_paise).where(
+        Subscription.listing_id == lid, Subscription.target_paise >= item.price_paise)
+    if previous is not None:
+        matches = matches.where(Subscription.target_paise < previous)
+    db.execute(insert(Notification).from_select(["owner", "price_id", "target_paise"], matches))
+    return price.id
+
+
+def _rows(stmt):
+    with database() as db:
+        return [dict(row) for row in db.execute(stmt).mappings()]
 
 
 def feed(pincode, steals_only, before_id, limit):
-    sql = f"""SELECT {FIELDS} FROM listings l JOIN observations p ON p.id=l.latest_id
-              WHERE l.latest_id IS NOT NULL"""
-    args = []
+    stmt = (select(*FIELDS).select_from(Listing)
+            .join(Observation, Observation.id == Listing.latest_id)
+            .where(Listing.latest_id.is_not(None)))
     if pincode is not None:
-        sql += " AND l.pincode=?"
-        args.append(pincode)
+        stmt = stmt.where(Listing.pincode == pincode)
     if steals_only:
-        sql += " AND l.latest_steal=1"
+        stmt = stmt.where(Listing.latest_steal == 1)
     if before_id is not None:
-        sql += " AND l.latest_id<?"
-        args.append(before_id)
-    with database() as db:
-        rows = db.execute(sql + " ORDER BY l.latest_id DESC LIMIT ?", (*args, limit))
-        return [dict(row) for row in rows]
+        stmt = stmt.where(Listing.latest_id < before_id)
+    return _rows(stmt.order_by(Listing.latest_id.desc()).limit(limit))
 
 
 def track(watch, owner="local"):
     with database(write=True) as db:
-        db.execute("""INSERT INTO subscriptions(listing_id,owner,target_paise) VALUES(?,?,?)
-                      ON CONFLICT(listing_id,owner) DO UPDATE SET target_paise=excluded.target_paise""",
-                   (listing_id(db, watch), owner, watch.target_paise))
+        lid = listing_id(db, watch)
+        db.merge(Subscription(listing_id=lid, owner=owner, target_paise=watch.target_paise))
     return watch
 
 
 def watches(owner="local"):
-    with database() as db:
-        rows = db.execute("""SELECT platform, sku, pincode, target_paise
-                             FROM subscriptions s JOIN listings l ON l.id=s.listing_id
-                             WHERE s.owner=?""", (owner,))
-        return [dict(row) for row in rows]
+    stmt = (select(Listing.platform, Listing.sku, Listing.pincode, Subscription.target_paise)
+            .join(Subscription, Subscription.listing_id == Listing.id)
+            .where(Subscription.owner == owner))
+    return _rows(stmt)
 
 
 def alerts(after_id, owner="local"):
-    with database() as db:
-        rows = db.execute(f"""
-            SELECT {FIELDS}, n.target_paise FROM notifications n
-            JOIN observations p ON p.id=n.price_id JOIN listings l ON l.id=p.listing_id
-            WHERE n.owner=? AND n.price_id>? ORDER BY n.price_id LIMIT 100""", (owner, after_id))
-        return [dict(row) for row in rows]
+    stmt = (select(*FIELDS, Notification.target_paise).select_from(Notification)
+            .join(Observation, Observation.id == Notification.price_id)
+            .join(Listing, Listing.id == Observation.listing_id)
+            .where(Notification.owner == owner, Notification.price_id > after_id)
+            .order_by(Notification.price_id).limit(100))
+    return _rows(stmt)

@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import test_api
 import test_storage
+from dealwatch.db import postgres_engine
 
 
 @unittest.skipUnless(os.getenv("TEST_POSTGRES") == "1", "set TEST_POSTGRES=1")
@@ -27,6 +28,7 @@ class PostgresTests(unittest.TestCase):
                          PGOPTIONS=f"-c search_path={schema}")
         env.start()
         self.addCleanup(env.stop)
+        self.addCleanup(postgres_engine().dispose)
         self.client = TestClient(app)
         self.addCleanup(self.client.close)
         self.key = dict(platform="shop", sku="tea", pincode="560001")
@@ -38,3 +40,4 @@ class PostgresTests(unittest.TestCase):
     test_demo = test_api.DealTests.test_demo
     test_concurrent_duplicates_and_owners = test_storage.StorageTests.test_concurrent_duplicates_and_owners
     test_pagination = test_storage.StorageTests.test_pagination
+    test_transaction_rollback = test_storage.StorageTests.test_transaction_rollback

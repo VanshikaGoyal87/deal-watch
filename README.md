@@ -91,10 +91,27 @@ record as a Submission and call ingest(item, source) with a stable source name.
 | --- | --- |
 | main.py | HTTP routes, pagination and the shared local account |
 | demo.py | Simulated feed adapter |
-| dealwatch/models.py | Input validation and normalization |
+| dealwatch/models.py | Pydantic input validation and normalization |
+| dealwatch/orm.py | SQLAlchemy mappings for all four tables |
 | dealwatch/ingestion.py | Deduplication, pricing rules and transaction boundary |
 | dealwatch/store.py | Listing lookup, price history, feed, subscriptions and alert queries |
-| dealwatch/db.py | Connections, foreign keys and versioned migration |
+| dealwatch/db.py | SQLAlchemy engines, session scope and SQLite migration |
+
+### SQLAlchemy sessions
+
+Each operation uses a short-lived SQLAlchemy 2 session. For example,
+`ingest()` opens one write transaction, locks the listing, checks recent
+prices and adds an observation. A flush obtains its ID so a single
+INSERT SELECT can create alerts for all matching subscribers. Exiting
+the context commits everything on success or rolls it back on failure.
+
+The PostgreSQL engine pools connections and checks them before reuse.
+SQLite opens a connection per session. Database settings are process-wide,
+so restart the API after changing them.
+
+The ORM maps existing tables. Keep using the SQL scripts below to initialize
+databases because they also install the trigger that updates the feed.
+No data import or schema change is required for the ORM upgrade.
 
 ### Storage model
 

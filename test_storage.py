@@ -6,6 +6,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+
 from dealwatch import store
 from dealwatch.db import database
 from dealwatch.ingestion import ingest
@@ -46,11 +49,11 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(ingest(self.item, "community")["id"], 4)
         self.assertFalse(store.feed(None, True, None, 10))
         with database() as db:
-            self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+            self.assertFalse(db.execute(text("PRAGMA foreign_key_check")).fetchall())
 
     def test_failed_upgrade_rolls_back(self):
         self.legacy(99)
-        with self.assertRaises(sqlite3.IntegrityError):
+        with self.assertRaises(IntegrityError):
             store.alerts(0)
         db = sqlite3.connect(self.path)
         self.addCleanup(db.close)
@@ -73,3 +76,18 @@ class StorageTests(unittest.TestCase):
         page = store.feed(None, False, None, 2)
         self.assertEqual([d["id"] for d in page], [3, 2])
         self.assertEqual(store.feed(None, False, page[-1]["id"], 2)[0]["id"], 1)
+
+    def test_transaction_rollback(self):
+        watch = Watch(platform="shop", sku="tea", pincode="560001", target_paise=300)
+        store.track(watch)
+        store.track(watch.model_copy(update={"target_paise": 500}))
+        self.assertEqual([w["target_paise"] for w in store.watches()], [500])
+        with self.assertRaisesRegex(RuntimeError, "abort"):
+            with database(write=True) as session:
+                lid = store.listing_id(session, self.item)
+                store.record(session, lid, self.item, "community", False, None)
+                raise RuntimeError("abort")
+        self.assertFalse(store.alerts(0))
+        self.assertFalse(store.feed(None, False, None, 10))
+        self.assertFalse(ingest(self.item, "community")["duplicate"])
+        self.assertEqual(len(store.alerts(0)), 1)
